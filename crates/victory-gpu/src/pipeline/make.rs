@@ -21,7 +21,7 @@
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -84,6 +84,25 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
+/// Whether the pipeline `key` crashed or hung the GPU driver's compiler when it was made ahead
+/// of a run on this PC (named in `warm-bad.txt` beside the pipeline library). Made again in the
+/// title, it would end the title inside the driver; left out, its draws or dispatches are dropped
+/// as for any pipeline the host does not make.
+fn crashed_driver(key: &str) -> bool {
+    static BAD: OnceLock<HashSet<String>> = OnceLock::new();
+    BAD.get_or_init(|| {
+        let bad: HashSet<String> = super::library::folder()
+            .and_then(|dir| std::fs::read_to_string(dir.join("warm-bad.txt")).ok())
+            .map(|text| text.lines().filter_map(|l| l.split_whitespace().next()).map(str::to_owned).collect())
+            .unwrap_or_default();
+        if !bad.is_empty() {
+            tracing::warn!(count = bad.len(), "pipelines that crashed the driver's compiler ahead of the run are left out");
+        }
+        bad
+    })
+    .contains(key)
+}
+
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
@@ -118,7 +137,10 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
-        let left_out = left_out(&shaders);
+        let key = key.finalize().to_hex()[..32].to_owned();
+        let left_out = left_out(&shaders).or_else(|| {
+            crashed_driver(&key).then_some("crashed the GPU driver's compiler when made ahead of the run, left out")
+        });
         Pending {
             screen,
             scene_input,
@@ -128,7 +150,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            key,
             used: AtomicBool::new(false),
         }
     }
